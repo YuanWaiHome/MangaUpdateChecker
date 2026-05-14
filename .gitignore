@@ -1,0 +1,11 @@
+target/
+browser-data/
+reports/
+*.log
+.idea/
+.vscode/
+.classpath
+.project
+.settings/
+*.iml
+mail.properties

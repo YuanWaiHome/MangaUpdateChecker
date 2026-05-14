@@ -1,0 +1,9 @@
+# 複製此檔為 mail.properties（與 check.bat 同目錄），並填入自己的 Gmail 與應用程式密碼。
+# mail.properties 已列入 .gitignore，請勿提交到 Git。
+#
+# Google 帳號需開啟「兩步驟驗證」，再到「應用程式密碼」產生 16 碼密碼（可含空格，程式會自動去掉空格）。
+
+mail.user=your@gmail.com
+mail.appPassword=xxxx xxxx xxxx xxxx
+# 選填；省略時預設寄給自己（與 mail.user 相同）
+# mail.to=your@gmail.com
