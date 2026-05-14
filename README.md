@@ -48,12 +48,12 @@ setup.bat
 ```json
 [
   {
-    "name": "一拳超人",
-    "url":  "https://m.happymh.com/manga/yiquanchaoren"
+    "name": "漫畫A",
+    "url":  "https://m.xxx.com/a"
   },
   {
-    "name": "海賊王",
-    "url":  "https://m.happymh.com/manga/haizeiwang"
+    "name": "漫畫B",
+    "url":  "https://m.xxx.com/b"
   }
 ]
 ```
@@ -66,9 +66,9 @@ setup.bat
 每行一筆，格式有三種寫法（任選）：
 
 ```
-https://m.happymh.com/manga/yiquanchaoren
-一拳超人 | https://m.happymh.com/manga/yiquanchaoren
-海賊王,https://m.happymh.com/manga/haizeiwang
+https://m.xxx.com/c
+漫畫A | https://m.xxx.com/a
+漫畫B,https://m.xxx.com/b
 ```
 
 `#` 開頭的行會被當成註解。
@@ -140,14 +140,14 @@ check.bat --no-mail
 
 ✅ 最近 3 天內有更新 (1)
 -----------------------------
- - 一拳超人
+ - 漫畫A
      最新章節：第 198 話
      更新時間：2026-05-13（昨天）
-     章節連結：https://m.happymh.com/reads/yiquanchaoren/xxxxx
+     章節連結：https://m.xxx.com/a
 
 ⏳ 已超過 3 天未更新 (1)
 -----------------------------
- - 海賊王
+ - 漫畫B
      最新章節：第 1118 話
      更新時間：2026-05-08（6 天前）
 ```
