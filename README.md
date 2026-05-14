@@ -200,4 +200,4 @@ MangaUpdateChecker/
 ## 八、注意事項
 
 * 本工具僅作個人追蹤更新使用，請適度控制執行頻率，避免造成網站負擔。
-* 請遵守 `m.happymh.com` 的服務條款與 `robots.txt`。
+* 請遵守 網站的服務條款與 `robots.txt`。
