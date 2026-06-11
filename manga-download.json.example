@@ -1,0 +1,37 @@
+{
+  "outputDir": "./downloads",
+  "chapterDelayMs": 3000,
+  "imageDelayMs": 300,
+  "mergeVertical": true,
+  "deletePartsAfterMerge": true,
+  "mergedFileName": "merged",
+  "mergeStripMaxHeight": 28000,
+  "mergeJpegQuality": 0.92,
+  "chapterIndexOrder": "newestFirst",
+  "items": [
+    {
+      "name": "絕對回歸",
+      "url": "https://m.happymh.com/manga/jueduihuigui",
+      "chapters": "latest"
+    },
+    {
+      "name": "奈米魔神",
+      "url": "https://m.happymh.com/manga/moutianchengweimoshen",
+      "chapters": 3
+    },
+    {
+      "name": "怪力亂神",
+      "url": "https://m.happymh.com/manga/guaililuanshen",
+      "chapters": "1-2"
+    },
+    {
+      "name": "指定話數標題",
+      "url": "https://m.happymh.com/manga/example",
+      "chapters": ["第198话", "第199话"]
+    },
+    {
+      "name": "單話直連",
+      "url": "https://m.happymh.com/reads/xxxxxxxx"
+    }
+  ]
+}

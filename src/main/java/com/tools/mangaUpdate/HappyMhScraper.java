@@ -1,5 +1,6 @@
 package com.tools.mangaUpdate;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDate;
@@ -7,18 +8,22 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.microsoft.playwright.APIRequestContext;
+import com.microsoft.playwright.APIResponse;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.options.LoadState;
+import com.microsoft.playwright.options.RequestOptions;
 
 /**
  * 透過 Playwright + Chromium 直接以瀏覽器訪問 m.happymh.com，
@@ -141,7 +146,9 @@ public class HappyMhScraper implements AutoCloseable {
 				// SPA 可能長連線，networkidle 逾時可忽略
 			}
 			waitForDetailContent(page);
-			page.waitForTimeout(1500);
+			// 更新檢查維持「新話在前」，不點排序切換（下載仍用 ensureFullChapterListLoaded）
+			ensureChapterListForUpdateCheck(page);
+			page.waitForTimeout(800);
 
 			log.info("   ✓ 載入完成：{}（title={}）",
 					page.url(), safeTitle(page));
@@ -216,19 +223,15 @@ public class HappyMhScraper implements AutoCloseable {
 					.max(java.util.Comparator.comparing(c -> c.parsedDate))
 					.orElse(null);
 
-			// 列表通常為降序：第一個 /reads/ 即最新話
-			Candidate firstReads = candidates.stream()
-					.filter(c -> c.chapterUrl != null || c.chapterTitle != null)
-					.findFirst()
-					.orElse(null);
+			Candidate newestChapter = pickNewestChapterCandidate(candidates);
 
 			// 優先：官方「更新时间」；否則退回章節列附近推斷出的最大日期
 			if (officialDate != null) {
 				result.setLatestChapterDate(officialDate);
 				result.setRawDateText(officialRaw);
-				if (firstReads != null) {
-					result.setLatestChapter(firstReads.chapterTitle);
-					result.setLatestChapterUrl(firstReads.chapterUrl);
+				if (newestChapter != null) {
+					result.setLatestChapter(newestChapter.chapterTitle);
+					result.setLatestChapterUrl(newestChapter.chapterUrl);
 				}
 				log.info("   選定（依頁面「更新时间」）：chapter={} / date={} (raw={})",
 						result.getLatestChapter(),
@@ -243,10 +246,10 @@ public class HappyMhScraper implements AutoCloseable {
 						result.getLatestChapter(),
 						result.getLatestChapterDate(),
 						result.getRawDateText());
-			} else if (firstReads != null) {
-				result.setLatestChapter(firstReads.chapterTitle);
-				result.setLatestChapterUrl(firstReads.chapterUrl);
-				result.setRawDateText(firstReads.dateText);
+			} else if (newestChapter != null) {
+				result.setLatestChapter(newestChapter.chapterTitle);
+				result.setLatestChapterUrl(newestChapter.chapterUrl);
+				result.setRawDateText(newestChapter.dateText);
 				log.info("   選定（僅章節，日期未解析）：chapter={} / raw={}",
 						result.getLatestChapter(),
 						result.getRawDateText());
@@ -295,6 +298,758 @@ public class HappyMhScraper implements AutoCloseable {
 		}
 		return result;
 	}
+
+	/* ====================================================================== *
+	 * 漫畫下載
+	 * ====================================================================== */
+
+	/**
+	 * 從漫畫詳情頁取得章節列表（新話在前，序號從 1 起算）。
+	 */
+	public List<ChapterRef> fetchChapterList(String mangaUrl) throws Exception {
+		Page page = null;
+		try {
+			page = openAndNavigate(mangaUrl);
+			ensureFullChapterListLoaded(page);
+			List<ChapterRef> chapters = extractChapterRefs(page);
+			logChapterListStats(chapters, "第一次");
+
+			if (clickChapterSortToggle(page)) {
+				page.waitForTimeout(1500);
+				scrollFullChapterList(page);
+				List<ChapterRef> pass2 = extractChapterRefs(page);
+				logChapterListStats(pass2, "排序切換後");
+				chapters = mergeChapterLists(chapters, pass2);
+			}
+
+			long untitled = chapters.stream()
+					.filter(c -> c.title() == null || c.title().isBlank()).count();
+			log.info("   章節列表（合併後）：{} 話（無標題 {} 筆）", chapters.size(), untitled);
+			if (!chapters.isEmpty() && untitled > chapters.size() / 2) {
+				log.warn("   多數章節未取得標題，以關鍵字篩選時可能找不到；請更新程式或回報頁面結構");
+			}
+			return chapters;
+		} finally {
+			closePageIfNeeded(page);
+		}
+	}
+
+	@SuppressWarnings("unchecked")
+	private List<ChapterRef> extractChapterRefs(Page page) {
+		Map<String, Object> data = (Map<String, Object>) page.evaluate(EXTRACTOR_JS);
+		Object debug = data.get("debug");
+		if (debug instanceof Map<?, ?> dbg) {
+			log.info("   章節萃取：mangaKeys={} chapterListRoot={}",
+					dbg.get("mangaKeys"), dbg.get("chapterListRoot"));
+		}
+		List<Map<String, Object>> raw =
+				(List<Map<String, Object>>) data.getOrDefault("candidates", List.of());
+		List<ChapterRef> chapters = new ArrayList<>();
+		int i = 1;
+		for (Map<String, Object> c : raw) {
+			String title = stringOrNull(c.get("chapterTitle"));
+			String url = stringOrNull(c.get("chapterUrl"));
+			if (url != null) {
+				chapters.add(new ChapterRef(i++, title, url));
+			}
+		}
+		return chapters;
+	}
+
+	private static List<ChapterRef> mergeChapterLists(List<ChapterRef> first, List<ChapterRef> second) {
+		java.util.LinkedHashMap<String, ChapterRef> byUrl = new java.util.LinkedHashMap<>();
+		for (ChapterRef c : first) {
+			byUrl.put(c.url(), c);
+		}
+		for (ChapterRef c : second) {
+			ChapterRef prev = byUrl.get(c.url());
+			if (prev == null) {
+				byUrl.put(c.url(), c);
+			} else {
+				String t1 = prev.title() != null ? prev.title() : "";
+				String t2 = c.title() != null ? c.title() : "";
+				if (t2.length() > t1.length()) {
+					byUrl.put(c.url(), new ChapterRef(prev.indexOneBased(), t2, c.url()));
+				}
+			}
+		}
+		List<ChapterRef> merged = new ArrayList<>(byUrl.values());
+		int idx = 1;
+		List<ChapterRef> out = new ArrayList<>();
+		for (ChapterRef c : merged) {
+			out.add(new ChapterRef(idx++, c.title(), c.url()));
+		}
+		return out;
+	}
+
+	private void logChapterListStats(List<ChapterRef> chapters, String passLabel) {
+		if (chapters.isEmpty()) {
+			log.info("   {}：0 話", passLabel);
+			return;
+		}
+		int minEp = Integer.MAX_VALUE;
+		int maxEp = Integer.MIN_VALUE;
+		for (ChapterRef c : chapters) {
+			Integer ep = parseEpisodeFromTitle(c.title());
+			if (ep != null) {
+				minEp = Math.min(minEp, ep);
+				maxEp = Math.max(maxEp, ep);
+			}
+		}
+		if (minEp != Integer.MAX_VALUE) {
+			log.info("   {}：{} 話，話數約第 {}–{} 话；首筆「{}」",
+					passLabel, chapters.size(), minEp, maxEp, chapters.get(0).title());
+		} else {
+			log.info("   {}：{} 話", passLabel, chapters.size());
+		}
+	}
+
+	private static Integer parseEpisodeFromTitle(String title) {
+		if (title == null) {
+			return null;
+		}
+		java.util.regex.Matcher m = java.util.regex.Pattern
+				.compile("第\\s*([0-9０-９]+)\\s*[话話]").matcher(title);
+		if (!m.find()) {
+			return null;
+		}
+		StringBuilder sb = new StringBuilder();
+		for (char ch : m.group(1).toCharArray()) {
+			if (ch >= '０' && ch <= '９') {
+				sb.append((char) ('0' + (ch - '０')));
+			} else {
+				sb.append(ch);
+			}
+		}
+		try {
+			return Integer.parseInt(sb.toString());
+		} catch (NumberFormatException e) {
+			return null;
+		}
+	}
+
+	private static boolean isUsableChapterTitle(String title) {
+		if (title == null || title.isBlank()) {
+			return false;
+		}
+		if (title.contains("共") && title.contains("章节")) {
+			return false;
+		}
+		if (title.contains("显示全部") || title.contains("顯示全部") || title.contains("给本王")) {
+			return false;
+		}
+		return parseEpisodeFromTitle(title) != null;
+	}
+
+	/** 從候選中選最新一話：優先取標題話數最大者，否則取列表第一筆（預期為新話在前）。 */
+	private static Candidate pickNewestChapterCandidate(List<Candidate> candidates) {
+		Candidate byEpisode = null;
+		int maxEp = -1;
+		for (Candidate c : candidates) {
+			if (!isUsableChapterTitle(c.chapterTitle)) {
+				continue;
+			}
+			Integer ep = parseEpisodeFromTitle(c.chapterTitle);
+			if (ep != null && ep > maxEp) {
+				maxEp = ep;
+				byEpisode = c;
+			}
+		}
+		if (byEpisode != null) {
+			return byEpisode;
+		}
+		return candidates.stream()
+				.filter(c -> isUsableChapterTitle(c.chapterTitle))
+				.findFirst()
+				.orElse(null);
+	}
+
+	/**
+	 * 下載單一話的所有圖片到 {@code outputDir}。
+	 *
+	 * @return 已寫入磁碟的檔案路徑
+	 */
+	/** 僅合併已下載的章節資料夾（可修復 AVIF 偽裝成 jpg 的舊檔）。 */
+	public void mergeChapterDirectory(Path chapterDir, VerticalChapterMerger.MergeSettings settings)
+			throws Exception {
+		if (!settings.enabled()) {
+			return;
+		}
+		Page page = null;
+		try {
+			page = context.newPage();
+			page.navigate("about:blank");
+			VerticalChapterMerger.mergeIfEnabled(chapterDir, settings, page);
+		} finally {
+			closePageIfNeeded(page);
+		}
+	}
+
+	public List<Path> downloadChapter(String chapterUrl, Path outputDir, int imageDelayMs) throws Exception {
+		Files.createDirectories(outputDir);
+		Map<String, byte[]> capturedFromBrowser = new ConcurrentHashMap<>();
+		Page page = null;
+		try {
+			page = context.newPage();
+			page.setDefaultTimeout(60_000);
+			page.setDefaultNavigationTimeout(60_000);
+			attachImageResponseCapture(page, capturedFromBrowser);
+
+			log.info("→ 連線：{}", chapterUrl);
+			page.navigate(chapterUrl);
+			waitPastCloudflare(page);
+			waitPageReady(page);
+
+			if (isCaptchaTitle(safeTitle(page))) {
+				throw new IllegalStateException("章節頁仍為人機驗證，請先完成 Cloudflare 驗證後重試");
+			}
+			scrollForLazyImages(page);
+			waitPageReady(page);
+			page.waitForTimeout(2000);
+
+			@SuppressWarnings("unchecked")
+			List<String> imageUrls = (List<String>) page.evaluate(CHAPTER_IMAGES_JS);
+			if (imageUrls == null || imageUrls.isEmpty()) {
+				log.warn("   未找到漫畫圖片：{}", chapterUrl);
+				return List.of();
+			}
+			log.info("   找到 {} 張圖片（瀏覽器已攔截 {} 筆 CDN 回應）",
+					imageUrls.size(), capturedFromBrowser.size());
+			log.info("   開始寫入磁碟（共 {} 張，請稍候）…", imageUrls.size());
+
+			APIRequestContext request = context.request();
+			List<Path> saved = new ArrayList<>();
+			int digits = String.valueOf(imageUrls.size()).length();
+			String fmt = "%0" + Math.max(3, digits) + "d";
+			int fail403 = 0;
+			int progressStep = Math.max(10, imageUrls.size() / 20);
+
+			for (int i = 0; i < imageUrls.size(); i++) {
+				String imgUrl = imageUrls.get(i);
+				String ext = guessExtension(imgUrl);
+				Path dest = outputDir.resolve(String.format(fmt, i + 1) + ext);
+
+				DownloadOutcome outcome = saveImage(
+						page, request, capturedFromBrowser, imgUrl, dest, chapterUrl);
+				if (outcome.success) {
+					saved.add(dest);
+				} else {
+					if (outcome.httpStatus == 403) {
+						fail403++;
+					}
+					log.warn("   下載失敗（{}）：{}", outcome.httpStatus > 0 ? outcome.httpStatus : "err", imgUrl);
+				}
+				int done = i + 1;
+				if (done == imageUrls.size() || done % progressStep == 0) {
+					log.info("   進度 {}/{}（已成功 {} 張）", done, imageUrls.size(), saved.size());
+				}
+				if (imageDelayMs > 0 && i < imageUrls.size() - 1) {
+					page.waitForTimeout(imageDelayMs);
+				}
+			}
+			if (fail403 > 0 && saved.isEmpty()) {
+				log.error("   全部圖片皆 403：請先執行 check.bat 並在瀏覽器完成驗證，勿使用 --headless");
+			}
+			log.info("   話數下載完成：{}/{} 張 → {}", saved.size(), imageUrls.size(), outputDir);
+			return saved;
+		} finally {
+			closePageIfNeeded(page);
+		}
+	}
+
+	private enum DownloadMethod {
+		BROWSER_CAPTURE, PAGE_FETCH, HTTP
+	}
+
+	private record DownloadOutcome(boolean success, DownloadMethod method, int httpStatus) {
+	}
+
+	private void attachImageResponseCapture(Page page, Map<String, byte[]> sink) {
+		page.onResponse(response -> {
+			try {
+				if (!isMangaImageUrl(response.url())) {
+					return;
+				}
+				if (response.status() != 200) {
+					return;
+				}
+				String ct = response.headers().get("content-type");
+				if (ct != null && !ct.toLowerCase().startsWith("image/")) {
+					return;
+				}
+				byte[] body = response.body();
+				if (body == null || body.length == 0) {
+					return;
+				}
+				putCaptured(sink, response.url(), body);
+			} catch (Exception e) {
+				log.trace("攔截圖片回應略過：{}", e.getMessage());
+			}
+		});
+	}
+
+	private static void putCaptured(Map<String, byte[]> sink, String url, byte[] body) {
+		sink.put(url, body);
+		String key = urlWithoutQuery(url);
+		if (!key.equals(url)) {
+			sink.put(key, body);
+		}
+	}
+
+	private static byte[] lookupCaptured(Map<String, byte[]> sink, String url) {
+		byte[] body = sink.get(url);
+		if (body != null) {
+			return body;
+		}
+		return sink.get(urlWithoutQuery(url));
+	}
+
+	private DownloadOutcome saveImage(
+			Page page,
+			APIRequestContext request,
+			Map<String, byte[]> captured,
+			String imageUrl,
+			Path dest,
+			String referer) {
+		try {
+			byte[] fromBrowser = lookupCaptured(captured, imageUrl);
+			if (fromBrowser != null) {
+				byte[] toWrite = MangaImageBytes.isJpeg(fromBrowser)
+						? fromBrowser
+						: MangaImageBytes.toJpegViaBrowser(page, fromBrowser);
+				Files.write(dest, toWrite);
+				return new DownloadOutcome(true, DownloadMethod.BROWSER_CAPTURE, 200);
+			}
+			DownloadOutcome fetch = downloadViaPageFetch(page, imageUrl, dest);
+			if (fetch.success) {
+				return fetch;
+			}
+			return downloadToFile(page, request, imageUrl, dest, referer);
+		} catch (Exception e) {
+			log.warn("   寫入檔案失敗 {}：{}", dest, e.getMessage());
+			return new DownloadOutcome(false, DownloadMethod.HTTP, 0);
+		}
+	}
+
+	@SuppressWarnings("unchecked")
+	private DownloadOutcome downloadViaPageFetch(Page page, String imageUrl, Path dest) {
+		try {
+			Object raw = page.evaluate(
+					"""
+							async (url) => {
+							  try {
+							    const r = await fetch(url, {
+							      credentials: 'include',
+							      referrer: document.location.href,
+							      mode: 'cors'
+							    });
+							    if (!r.ok) return { ok: false, status: r.status };
+							    const ab = await r.arrayBuffer();
+							    return { ok: true, status: r.status, data: Array.from(new Uint8Array(ab)) };
+							  } catch (e) {
+							    return { ok: false, status: 0, error: String(e) };
+							  }
+							}
+							""",
+					imageUrl);
+			if (!(raw instanceof Map<?, ?> map)) {
+				return new DownloadOutcome(false, DownloadMethod.PAGE_FETCH, 0);
+			}
+			Object ok = map.get("ok");
+			if (!Boolean.TRUE.equals(ok)) {
+				Object status = map.get("status");
+				int code = status instanceof Number n ? n.intValue() : 0;
+				return new DownloadOutcome(false, DownloadMethod.PAGE_FETCH, code);
+			}
+			Object data = map.get("data");
+			if (!(data instanceof List<?> list) || list.isEmpty()) {
+				return new DownloadOutcome(false, DownloadMethod.PAGE_FETCH, 0);
+			}
+			byte[] bytes = new byte[list.size()];
+			for (int i = 0; i < list.size(); i++) {
+				Object n = list.get(i);
+				bytes[i] = (byte) (n instanceof Number num ? num.intValue() : 0);
+			}
+			if (!MangaImageBytes.isJpeg(bytes)) {
+				bytes = MangaImageBytes.toJpegViaBrowser(page, bytes);
+			}
+			Files.write(dest, bytes);
+			return new DownloadOutcome(true, DownloadMethod.PAGE_FETCH, 200);
+		} catch (Exception e) {
+			log.debug("   page.fetch 失敗 {}：{}", imageUrl, e.getMessage());
+			return new DownloadOutcome(false, DownloadMethod.PAGE_FETCH, 0);
+		}
+	}
+
+	private void waitPageReady(Page page) {
+		try {
+			page.waitForLoadState(LoadState.DOMCONTENTLOADED);
+		} catch (Exception ignore) {
+			// no-op
+		}
+		try {
+			page.waitForLoadState(LoadState.NETWORKIDLE,
+					new Page.WaitForLoadStateOptions().setTimeout(20_000));
+		} catch (Exception ignore) {
+			// no-op
+		}
+		page.waitForTimeout(800);
+	}
+
+	private static boolean isMangaImageUrl(String url) {
+		if (url == null || url.isBlank()) {
+			return false;
+		}
+		String u = url.toLowerCase();
+		return u.contains("ruicdn.happymh.com")
+				|| (u.contains("happymh.com") && u.matches(".*\\.(jpe?g|png|webp|gif)(\\?.*)?$"));
+	}
+
+	private static String urlWithoutQuery(String url) {
+		int q = url.indexOf('?');
+		return q > 0 ? url.substring(0, q) : url;
+	}
+
+	private Page openAndNavigate(String url) {
+		Page page = context.newPage();
+		page.setDefaultTimeout(60_000);
+		page.setDefaultNavigationTimeout(60_000);
+		log.info("→ 連線：{}", url);
+		page.navigate(url);
+		waitPastCloudflare(page);
+		try {
+			page.waitForLoadState(LoadState.DOMCONTENTLOADED);
+		} catch (Exception ignore) {
+			// no-op
+		}
+		try {
+			page.waitForLoadState(LoadState.NETWORKIDLE,
+					new Page.WaitForLoadStateOptions().setTimeout(15_000));
+		} catch (Exception ignore) {
+			// no-op
+		}
+		page.waitForTimeout(1500);
+		return page;
+	}
+
+	private void closePageIfNeeded(Page page) {
+		if (page != null && !keepPagesOpen) {
+			try {
+				page.close();
+			} catch (Exception ignore) {
+				// no-op
+			}
+		}
+	}
+
+	/**
+	 * 更新檢查用：展開並捲動章節列表，但不切換排序（維持網站預設「新話在前」）。
+	 * 下載流程請使用 {@link #ensureFullChapterListLoaded}。
+	 */
+	private void ensureChapterListForUpdateCheck(Page page) {
+		waitForDetailContent(page);
+		page.waitForTimeout(400);
+		clickExpandAllChaptersButton(page);
+		page.waitForTimeout(1200);
+		scrollFullChapterList(page);
+		try {
+			page.evaluate("() => window.scrollTo(0, 0)");
+			page.waitForTimeout(300);
+		} catch (Exception ignore) {
+			// no-op
+		}
+	}
+
+	/**
+	 * 詳情頁章節常為折疊或虛擬列表；happymh 需先點「显示全部章节」等按鈕才會掛上完整列表與標題。
+	 */
+	private void ensureFullChapterListLoaded(Page page) {
+		waitForDetailContent(page);
+		page.waitForTimeout(400);
+		clickExpandAllChaptersButton(page);
+		page.waitForTimeout(1200);
+		clickChapterSortToggle(page);
+		page.waitForTimeout(1500);
+		scrollFullChapterList(page);
+		try {
+			page.evaluate("() => window.scrollTo(0, 0)");
+			page.waitForTimeout(300);
+		} catch (Exception ignore) {
+			// no-op
+		}
+	}
+
+	/** 章節虛擬列表：先回到列表頂端，再逐步往下捲以載入更多 DOM。 */
+	private void scrollFullChapterList(Page page) {
+		try {
+			page.evaluate(CHAPTER_LIST_SCROLL_TO_TOP_JS);
+			page.waitForTimeout(400);
+		} catch (Exception ignore) {
+			// no-op
+		}
+		int lastCount = -1;
+		int unchangedRounds = 0;
+		for (int round = 0; round < 120; round++) {
+			Object raw = page.evaluate(CHAPTER_LIST_COUNT_JS);
+			int count = raw instanceof Number ? ((Number) raw).intValue() : 0;
+			if (count == lastCount) {
+				unchangedRounds++;
+				if (unchangedRounds >= 6 && round > 12) {
+					log.info("   本章節列表連結載入穩定（約 {} 個 mangaread 錨點）", count);
+					break;
+				}
+			} else {
+				unchangedRounds = 0;
+				lastCount = count;
+			}
+			try {
+				page.evaluate(CHAPTER_LIST_SCROLL_JS);
+			} catch (Exception ignore) {
+				// no-op
+			}
+			page.waitForTimeout(280);
+		}
+	}
+
+	/**
+	 * happymh 詳情頁：預設只顯示少量章節，需點「给本王显示全部章节」等才載入完整列表（否則關鍵字／all 都會缺話）。
+	 */
+	private void clickExpandAllChaptersButton(Page page) {
+		boolean clicked = false;
+		String[] playwrightSelectors = {
+				"[class*='chapterButton-moreButton']",
+				"[class*='moreButton']",
+				"text=/显示全部章节/",
+				"text=/顯示全部章節/",
+				"text=/全部章节/",
+				"text=/全部章節/",
+				"role=button >> text=/显示全部/",
+		};
+		for (String sel : playwrightSelectors) {
+			try {
+				Locator loc = page.locator(sel);
+				if (loc.count() == 0) {
+					continue;
+				}
+				Locator first = loc.first();
+				first.scrollIntoViewIfNeeded();
+				first.click(new Locator.ClickOptions().setTimeout(8000));
+				String label = first.innerText();
+				log.info("   已點擊展開全部章節：{}", truncate(label, 60));
+				clicked = true;
+				break;
+			} catch (Exception e) {
+				log.trace("展開按鈕選取器 {}：{}", sel, e.getMessage());
+			}
+		}
+		if (!clicked) {
+			try {
+				Object ok = page.evaluate("""
+						async () => {
+						  const delay = ms => new Promise(r => setTimeout(r, ms));
+						  const patterns = [
+						    /显示全部章节/i, /顯示全部章節/i, /全部章节/i, /全部章節/i,
+						    /显示全部/i, /查看更多章节/i, /更多章节/i
+						  ];
+						  const candidates = document.querySelectorAll(
+						    '[class*=\"chapterButton-moreButton\"], [class*=\"moreButton\"], ' +
+						    '[role=\"button\"], button, a, div, span'
+						  );
+						  for (const el of candidates) {
+						    const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+						    if (!t || t.length > 120) continue;
+						    if (!patterns.some(p => p.test(t))) continue;
+						    try {
+						      el.scrollIntoView({ block: 'center' });
+						      el.click();
+						      await delay(800);
+						      return { ok: true, text: t.slice(0, 80) };
+						    } catch (e) { /* ignore */ }
+						  }
+						  return { ok: false };
+						}
+						""");
+				if (ok instanceof Map<?, ?> map && Boolean.TRUE.equals(map.get("ok"))) {
+					log.info("   已點擊展開全部章節（JS）：{}", map.get("text"));
+					clicked = true;
+				}
+			} catch (Exception e) {
+				log.debug("JS 展開章節按鈕失敗：{}", e.getMessage());
+			}
+		}
+		if (!clicked) {
+			log.warn("   未找到「显示全部章节」按鈕；若章節不全請在瀏覽器視窗手動點一下該按鈕後重試");
+		}
+	}
+
+	/**
+	 * happymh 詳情頁：預設新話在前，虛擬列表常只掛載一段話數；點「点我改变排序」後才會露出第 1、2 话等。
+	 *
+	 * @return 是否成功點擊
+	 */
+	private boolean clickChapterSortToggle(Page page) {
+		String[] playwrightSelectors = {
+				"text=/点我改变排序/",
+				"text=/點我改變排序/",
+				"text=/改变排序/",
+				"text=/改變排序/",
+				"[class*='ListItemText-secondary']:has-text('排序')",
+				"p:has-text('改变排序')",
+		};
+		for (String sel : playwrightSelectors) {
+			try {
+				Locator loc = page.locator(sel);
+				if (loc.count() == 0) {
+					continue;
+				}
+				Locator first = loc.first();
+				first.scrollIntoViewIfNeeded();
+				first.click(new Locator.ClickOptions().setTimeout(8000));
+				log.info("   已點擊改變排序：{}", truncate(first.innerText(), 60));
+				return true;
+			} catch (Exception e) {
+				log.trace("排序按鈕選取器 {}：{}", sel, e.getMessage());
+			}
+		}
+		try {
+			Object ok = page.evaluate("""
+					async () => {
+					  const delay = ms => new Promise(r => setTimeout(r, ms));
+					  const patterns = [/点我改变排序/i, /點我改變排序/i, /改变排序/i, /改變排序/i];
+					  const candidates = document.querySelectorAll(
+					    '[class*="ListItemText-secondary"], p, span, [role="button"], button');
+					  for (const el of candidates) {
+					    const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+					    if (!t || t.length > 40) continue;
+					    if (!patterns.some(p => p.test(t))) continue;
+					    try {
+					      el.scrollIntoView({ block: 'center' });
+					      el.click();
+					      await delay(800);
+					      return { ok: true, text: t };
+					    } catch (e) { /* ignore */ }
+					  }
+					  return { ok: false };
+					}
+					""");
+			if (ok instanceof Map<?, ?> map && Boolean.TRUE.equals(map.get("ok"))) {
+				log.info("   已點擊改變排序（JS）：{}", map.get("text"));
+				return true;
+			}
+		} catch (Exception e) {
+			log.debug("JS 改變排序失敗：{}", e.getMessage());
+		}
+		log.warn("   未找到「点我改变排序」；若缺少早期話數請在瀏覽器手動點一下後重試");
+		return false;
+	}
+
+	private static String truncate(String s, int max) {
+		if (s == null) {
+			return "";
+		}
+		String t = s.replaceAll("\\s+", " ").trim();
+		return t.length() <= max ? t : t.substring(0, max) + "…";
+	}
+
+	private void scrollForLazyImages(Page page) {
+		try {
+			page.evaluate("""
+					async () => {
+					  const delay = ms => new Promise(r => setTimeout(r, ms));
+					  const step = Math.max(300, Math.floor(window.innerHeight * 0.8));
+					  let y = 0;
+					  const max = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+					  while (y < max) {
+					    window.scrollTo(0, y);
+					    await delay(400);
+					    y += step;
+					  }
+					  window.scrollTo(0, 0);
+					  await delay(500);
+					}
+					""");
+			page.waitForTimeout(1000);
+		} catch (Exception e) {
+			log.warn("   滾動載入圖片時發生錯誤：{}", e.getMessage());
+		}
+	}
+
+	private DownloadOutcome downloadToFile(
+			Page page, APIRequestContext request, String imageUrl, Path dest, String referer) {
+		try {
+			RequestOptions opts = RequestOptions.create()
+					.setHeader("User-Agent", DEFAULT_UA)
+					.setHeader("Referer", referer)
+					.setHeader("Origin", "https://m.happymh.com")
+					.setHeader("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+					.setHeader("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.8")
+					.setHeader("Sec-Fetch-Dest", "image")
+					.setHeader("Sec-Fetch-Mode", "no-cors")
+					.setHeader("Sec-Fetch-Site", "same-site");
+			APIResponse resp = request.get(imageUrl, opts);
+			if (!resp.ok()) {
+				return new DownloadOutcome(false, DownloadMethod.HTTP, resp.status());
+			}
+			byte[] body = resp.body();
+			if (!MangaImageBytes.isJpeg(body)) {
+				body = MangaImageBytes.toJpegViaBrowser(page, body);
+			}
+			Files.write(dest, body);
+			return new DownloadOutcome(true, DownloadMethod.HTTP, resp.status());
+		} catch (Exception e) {
+			log.debug("   HTTP 下載錯誤 {}：{}", imageUrl, e.getMessage());
+			return new DownloadOutcome(false, DownloadMethod.HTTP, 0);
+		}
+	}
+
+	private static boolean isCaptchaTitle(String title) {
+		if (title == null) {
+			return false;
+		}
+		return title.contains("人机验证") || title.contains("人機驗證")
+				|| title.contains("CAPTCHA") || title.contains("验证");
+	}
+
+	private static String guessExtension(String url) {
+		String lower = url.toLowerCase();
+		if (lower.contains(".png")) {
+			return ".png";
+		}
+		if (lower.contains(".webp")) {
+			return ".webp";
+		}
+		if (lower.contains(".gif")) {
+			return ".gif";
+		}
+		return ".jpg";
+	}
+
+	private static final String CHAPTER_IMAGES_JS = """
+			() => {
+			  function pickSrc(img) {
+			    return img.currentSrc || img.src || img.getAttribute('data-src') || img.getAttribute('data-original') || '';
+			  }
+			  function isMangaImg(img, src) {
+			    const id = (img.id || '');
+			    if (src.includes('ruicdn.happymh.com')) return true;
+			    if (id.startsWith('scan')) return true;
+			    if (src.includes('happymh.com') && /\\.(jpe?g|png|webp|gif)(\\?|$)/i.test(src)) return true;
+			    return false;
+			  }
+			  const items = [];
+			  const seen = new Set();
+			  for (const img of document.querySelectorAll('img')) {
+			    const src = pickSrc(img);
+			    if (!src || seen.has(src)) continue;
+			    if (!isMangaImg(img, src)) continue;
+			    seen.add(src);
+			    const id = img.id || '';
+			    items.push({ src, id, order: id.startsWith('scan') ? id : src });
+			  }
+			  items.sort((a, b) => a.order.localeCompare(b.order, undefined, { numeric: true }));
+			  return items.map(x => x.src);
+			}
+			""";
 
 	/** 若有 Cloudflare 挑戰畫面則等到通過為止。 */
 	private void waitPastCloudflare(Page page) {
@@ -530,6 +1285,106 @@ public class HappyMhScraper implements AutoCloseable {
 		return null;
 	}
 
+	/** 只統計當前漫畫的 mangaread 連結（排除「你可能也会喜欢」等區塊）。 */
+	private static final String CHAPTER_LIST_COUNT_JS = """
+			() => {
+			  function getMangaKeys() {
+			    const keys = new Set();
+			    try {
+			      if (typeof MIP !== 'undefined' && MIP.getData) {
+			        const c = MIP.getData('serie_code');
+			        if (c != null && String(c).length > 0) keys.add(String(c));
+			      }
+			    } catch (e) { /* ignore */ }
+			    const m = location.pathname.match(/\\/manga\\/([^/?#]+)/);
+			    if (m && m[1]) keys.add(m[1]);
+			    return keys;
+			  }
+			  function belongs(href, keys) {
+			    if (keys.size === 0) return true;
+			    for (const k of keys) {
+			      if (href.includes('/mangaread/' + k + '/')) return true;
+			    }
+			    return false;
+			  }
+			  const keys = getMangaKeys();
+			  let n = 0;
+			  for (const a of document.querySelectorAll('a[href*="mangaread"]')) {
+			    if (belongs(a.href, keys)) n++;
+			  }
+			  return n;
+			}
+			""";
+
+	private static final String CHAPTER_LIST_SCROLL_TO_TOP_JS = """
+			() => {
+			  function findChapterListRoot() {
+			    const more = document.querySelector('[class*="chapterButton-moreButton"]');
+			    if (more) {
+			      let el = more.parentElement;
+			      for (let i = 0; i < 18 && el; i++) {
+			        if (el.querySelectorAll('[class*="ListItemText-primary"]').length >= 2) return el;
+			        el = el.parentElement;
+			      }
+			    }
+			    return null;
+			  }
+			  function scrollableOf(el) {
+			    let p = el;
+			    for (let i = 0; i < 22 && p; i++) {
+			      const st = window.getComputedStyle(p);
+			      const oy = st.overflowY;
+			      if ((oy === 'auto' || oy === 'scroll') && p.scrollHeight > p.clientHeight + 40) return p;
+			      p = p.parentElement;
+			    }
+			    return null;
+			  }
+			  const root = findChapterListRoot();
+			  const box = root ? scrollableOf(root) : null;
+			  if (box) {
+			    box.scrollTop = 0;
+			  } else {
+			    window.scrollTo(0, 0);
+			  }
+			}
+			""";
+
+	private static final String CHAPTER_LIST_SCROLL_JS = """
+			() => {
+			  function findChapterListRoot() {
+			    const more = document.querySelector('[class*="chapterButton-moreButton"]');
+			    if (more) {
+			      let el = more.parentElement;
+			      for (let i = 0; i < 18 && el; i++) {
+			        if (el.querySelectorAll('[class*="ListItemText-primary"]').length >= 2) return el;
+			        el = el.parentElement;
+			      }
+			    }
+			    return null;
+			  }
+			  function scrollableOf(el) {
+			    let p = el;
+			    for (let i = 0; i < 22 && p; i++) {
+			      const st = window.getComputedStyle(p);
+			      const oy = st.overflowY;
+			      if ((oy === 'auto' || oy === 'scroll') && p.scrollHeight > p.clientHeight + 40) return p;
+			      p = p.parentElement;
+			    }
+			    return null;
+			  }
+			  const root = findChapterListRoot();
+			  const box = root ? scrollableOf(root) : null;
+			  if (box) {
+			    box.scrollTop = Math.min(box.scrollTop + box.clientHeight * 0.9, box.scrollHeight);
+			  } else {
+			    const h = Math.max(
+			      document.body ? document.body.scrollHeight : 0,
+			      document.documentElement ? document.documentElement.scrollHeight : 0);
+			    window.scrollTo(0, h);
+			  }
+			}
+			""";
+
 	/**
 	 * 在頁面中萃取資料。
 	 *
@@ -616,8 +1471,112 @@ public class HappyMhScraper implements AutoCloseable {
 			    return null;
 			  }
 
+			  const SKIP_CHAPTER_TITLE = /显示全部|顯示全部|全部章节|全部章節|给本王/i;
+
+			  function getMangaKeys() {
+			    const keys = new Set();
+			    try {
+			      if (typeof MIP !== 'undefined' && MIP.getData) {
+			        const c = MIP.getData('serie_code');
+			        if (c != null && String(c).length > 0) keys.add(String(c));
+			      }
+			    } catch (e) { /* ignore */ }
+			    const m = location.pathname.match(/\\/manga\\/([^/?#]+)/);
+			    if (m && m[1]) keys.add(m[1]);
+			    return keys;
+			  }
+
+			  function hrefBelongsToCurrentManga(href) {
+			    const keys = getMangaKeys();
+			    if (keys.size === 0) return true;
+			    for (const k of keys) {
+			      if (href.includes('/mangaread/' + k + '/')) return true;
+			      if (href.includes('/mangaread/' + k + '?')) return true;
+			    }
+			    return false;
+			  }
+
+			  function isInExcludedSection(el) {
+			    let p = el;
+			    for (let d = 0; d < 18 && p; d++) {
+			      const text = ((p.getAttribute && p.getAttribute('aria-label')) || '')
+			          + ' ' + ((p.innerText || '').slice(0, 400));
+			      if (/你可能也会喜欢|猜你喜欢|相关推荐|推荐阅读|大家在看|更多推荐/i.test(text)) return true;
+			      p = p.parentElement;
+			    }
+			    return false;
+			  }
+
+			  function findChapterListRoot() {
+			    const more = document.querySelector('[class*="chapterButton-moreButton"]');
+			    if (more) {
+			      let el = more.parentElement;
+			      for (let i = 0; i < 18 && el; i++) {
+			        const n = el.querySelectorAll('[class*="ListItemText-primary"]').length;
+			        if (n >= 2) return el;
+			        el = el.parentElement;
+			      }
+			      if (more.parentElement && more.parentElement.parentElement) {
+			        return more.parentElement.parentElement;
+			      }
+			    }
+			    for (const list of document.querySelectorAll('[class*="chapter"], .MuiList-root')) {
+			      const n = list.querySelectorAll('[class*="ListItemText-primary"]').length;
+			      if (n >= 3 && /第\\s*[0-9０-９]+\\s*[话話]/.test(list.innerText || '')) return list;
+			    }
+			    return null;
+			  }
+
+			  function isChapterReadHref(href) {
+			    if (!href || /login|register|help|vip|javascript:/i.test(href)) return false;
+			    if (!/\\/reads\\/|\\/read\\/|reads\\/|mangaread|chapter|episode|话|話/i.test(href)) return false;
+			    return hrefBelongsToCurrentManga(href);
+			  }
+
+			  /** happymh：標題常在 MuiListItemText-primary，<a> 本身無文字 */
+			  function chapterTitleFromLink(link) {
+			    const direct = normalizeZW((link.innerText || link.textContent || '').trim())
+			        .replace(/\\s+/g, ' ');
+			    if (direct.length >= 2 && /第\\s*[0-9０-９]+\\s*[话話]/.test(direct) && !SKIP_CHAPTER_TITLE.test(direct)) {
+			      return direct.slice(0, 120);
+			    }
+			    const roots = [];
+			    if (link.closest) {
+			      const btn = link.closest('[class*="ListItemButton"], [class*="ListItem-root"], li, [role="listitem"]');
+			      if (btn) roots.push(btn);
+			    }
+			    let el = link.parentElement;
+			    for (let depth = 0; depth < 10 && el; depth++) {
+			      roots.push(el);
+			      el = el.parentElement;
+			    }
+			    for (const root of roots) {
+			      const primary = root.querySelector('[class*="ListItemText-primary"]');
+			      if (primary) {
+			        const t = normalizeZW((primary.innerText || primary.textContent || '').trim())
+			            .replace(/\\s+/g, ' ');
+			        if (t.length >= 2 && !SKIP_CHAPTER_TITLE.test(t)) {
+			          return t.slice(0, 120);
+			        }
+			      }
+			      const block = normalizeZW((root.innerText || root.textContent || '').trim())
+			          .replace(/\\s+/g, ' ');
+			      if (block.length >= 2 && /第\\s*[0-9０-９]+\\s*[话話]/.test(block) && !SKIP_CHAPTER_TITLE.test(block)) {
+			        return block.slice(0, 120);
+			      }
+			    }
+			    if (direct.length >= 2 && !SKIP_CHAPTER_TITLE.test(direct)) {
+			      return direct.slice(0, 120);
+			    }
+			    return null;
+			  }
+
 			  function collectChapterLinks() {
+			    const root = findChapterListRoot();
+			    const scope = root || document;
 			    const selectors = [
+			      "a[href*='/mangaread/']",
+			      "a[href*='mangaread']",
 			      "a[href*='/reads/']",
 			      "a[href*='reads/']",
 			      "a[href*='/read/']",
@@ -628,47 +1587,116 @@ public class HappyMhScraper implements AutoCloseable {
 			    const seen = new Set();
 			    const out = [];
 			    for (const sel of selectors) {
-			      for (const link of document.querySelectorAll(sel)) {
+			      for (const link of scope.querySelectorAll(sel)) {
+			        if (isInExcludedSection(link)) continue;
 			        const href = (link.getAttribute('href') || '') + (link.href || '');
-			        if (!href || seen.has(link.href)) continue;
-			        if (/login|register|help|vip|javascript:/i.test(href)) continue;
-			        seen.add(link.href);
-			        out.push(link);
-			        if (out.length >= 80) return out;
-			      }
-			    }
-			    if (out.length === 0) {
-			      for (const link of document.querySelectorAll('a[href]')) {
-			        const h = (link.getAttribute('href') || '') + (link.href || '');
-			        if (!/read|episode|chapter|话|話|話數/i.test(h)) continue;
-			        if (/login|register|javascript:/i.test(h)) continue;
+			        if (!href || !isChapterReadHref(href)) continue;
 			        if (seen.has(link.href)) continue;
 			        seen.add(link.href);
 			        out.push(link);
-			        if (out.length >= 80) return out;
+			        if (out.length >= 2000) return out;
+			      }
+			    }
+			    if (out.length === 0) {
+			      for (const link of scope.querySelectorAll('a[href]')) {
+			        if (isInExcludedSection(link)) continue;
+			        const h = (link.getAttribute('href') || '') + (link.href || '');
+			        if (!isChapterReadHref(h)) continue;
+			        if (seen.has(link.href)) continue;
+			        seen.add(link.href);
+			        out.push(link);
+			        if (out.length >= 2000) return out;
 			      }
 			    }
 			    return out;
+			  }
+
+			  function mergeCandidate(byUrl, url, chapterTitle, dateText) {
+			    if (!url) return;
+			    const prev = byUrl.get(url);
+			    if (!prev) {
+			      byUrl.set(url, {
+			        chapterTitle: chapterTitle || null,
+			        chapterUrl: url,
+			        dateText: dateText || null
+			      });
+			      return;
+			    }
+			    const prevTitle = prev.chapterTitle || '';
+			    const newTitle = chapterTitle || '';
+			    if (newTitle.length > prevTitle.length) {
+			      prev.chapterTitle = newTitle;
+			    }
+			    if (!prev.dateText && dateText) {
+			      prev.dateText = dateText;
+			    }
+			  }
+
+			  function findReadUrlNear(el) {
+			    if (!el) return null;
+			    const roots = [];
+			    if (el.closest) {
+			      const near = el.closest(
+			          '[class*="ListItemButton"], [class*="ListItem-root"], li, [role="listitem"]');
+			      if (near) roots.push(near);
+			    }
+			    let p = el.parentElement;
+			    for (let d = 0; d < 12 && p; d++) {
+			      roots.push(p);
+			      p = p.parentElement;
+			    }
+			    for (const root of roots) {
+			      if (root.tagName === 'A' && root.href && isChapterReadHref(root.href)) {
+			        return root.href;
+			      }
+			      const a = root.querySelector(
+			          'a[href*="/reads/"], a[href*="reads/"], a[href*="mangaread"], a[href*="/read/"]');
+			      if (a && a.href && isChapterReadHref(a.href)) return a.href;
+			      const dh = root.getAttribute && (root.getAttribute('data-href') || root.getAttribute('data-url'));
+			      if (dh) {
+			        try {
+			          const abs = new URL(dh, location.origin).href;
+			          if (isChapterReadHref(abs)) return abs;
+			        } catch (e) { /* ignore */ }
+			      }
+			    }
+			    return null;
+			  }
+
+			  function enrichFromListItemTitles(byUrl) {
+			    const root = findChapterListRoot();
+			    const titleEls = (root || document).querySelectorAll(
+			        '[class*="ListItemText-primary"], .MuiListItemText-primary');
+			    for (const span of titleEls) {
+			      if (isInExcludedSection(span)) continue;
+			      const t = normalizeZW((span.innerText || span.textContent || '').trim())
+			          .replace(/\\s+/g, ' ');
+			      if (t.length < 2 || SKIP_CHAPTER_TITLE.test(t)) continue;
+			      if (!/第\\s*[0-9０-９]+\\s*[话話]/.test(t)) continue;
+			      const href = findReadUrlNear(span);
+			      if (!href || !isChapterReadHref(href)) continue;
+			      mergeCandidate(byUrl, href, t.slice(0, 120), null);
+			    }
 			  }
 
 			  const titleEl = document.querySelector('h1, .manga-title, [class*=\"manga-title\"]');
 			  const title = (titleEl && titleEl.innerText) ? titleEl.innerText : (document.title || '');
 
 			  const links = collectChapterLinks();
-			  const candidates = [];
+			  const byUrl = new Map();
 			  for (const link of links) {
-			    const chapterTitle = normalizeZW((link.innerText || link.textContent || '').trim())
-			        .replace(/\\s+/g, ' ').slice(0, 120);
+			    const url = link.href || null;
+			    const chapterTitle = chapterTitleFromLink(link);
 			    const dateText = dateNearLink(link);
-			    candidates.push({
-			      chapterTitle: chapterTitle || null,
-			      chapterUrl:   link.href || null,
-			      dateText:     dateText || null
-			    });
+			    mergeCandidate(byUrl, url, chapterTitle, dateText);
 			  }
+			  enrichFromListItemTitles(byUrl);
+			  const candidates = Array.from(byUrl.values());
 
 			  const bodyT = normalizeZW((document.body && document.body.innerText) ? document.body.innerText : '');
 			  const debug = {
+			    mangaKeys: Array.from(getMangaKeys()),
+			    chapterListRoot: !!findChapterListRoot(),
 			    readsAnchors: document.querySelectorAll("a[href*='/reads/']").length,
 			    readLikeAnchors: document.querySelectorAll('a[href*=\"read\"]').length,
 			    hasUpdateTimeInBody: bodyT.includes('更新时间') || bodyT.includes('更新時間'),

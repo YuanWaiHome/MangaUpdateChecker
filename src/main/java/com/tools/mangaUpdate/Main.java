@@ -34,6 +34,8 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
  *   --report=&lt;路徑&gt;   報告輸出檔（預設 reports/update-report-yyyyMMdd-HHmmss.txt）
  *   --no-mail         不要寄 Gmail（預設每次跑完都會嘗試寄信，需已設定帳密才會真的寄出）
  *   --mail            明確要寄信（預設已開；與 --no-mail 同列時以最後出現的參數為準）
+ *   --download        改為下載漫畫圖片（讀 manga-download.json，不檢查更新）
+ *   --download-config=&lt;路徑&gt;  下載設定檔（預設 manga-download.json）
  *
  * 漫畫清單檔格式：
  *   manga-list.json — JSON 陣列：[{"name": "顯示名", "url": "https://m.happymh.com/manga/xxx"}, ...]
@@ -47,6 +49,11 @@ public class Main {
 
 	public static void main(String[] args) {
 		Path listPath = null;
+		Path downloadConfigPath = null;
+		Path mergeDirOnly = null;
+		String mergeDirArg = null;
+		boolean mergeOnlyMode = false;
+		boolean downloadMode = false;
 		int days = 3;
 		boolean headless = false;
 		boolean keepOpen = false;
@@ -55,7 +62,18 @@ public class Main {
 		boolean sendMail = true;
 
 		for (String arg : args) {
-			if (arg.startsWith("--list=")) {
+			if (arg.equals("--download")) {
+				downloadMode = true;
+			} else if (arg.startsWith("--download-config=")) {
+				downloadConfigPath = Paths.get(arg.substring("--download-config=".length()));
+				downloadMode = true;
+			} else if (arg.startsWith("--merge-dir=")) {
+				mergeDirArg = arg.substring("--merge-dir=".length());
+				downloadMode = true;
+			} else if (arg.equals("--merge-only")) {
+				mergeOnlyMode = true;
+				downloadMode = true;
+			} else if (arg.startsWith("--list=")) {
 				listPath = Paths.get(arg.substring("--list=".length()));
 			} else if (arg.startsWith("--days=")) {
 				days = Integer.parseInt(arg.substring("--days=".length()));
@@ -81,6 +99,15 @@ public class Main {
 
 		int exitCode = 0;
 		try {
+			if (downloadMode) {
+				if (mergeDirArg != null) {
+					mergeDirOnly = MangaMergeRunner.resolveMergeDirArg(mergeDirArg);
+				}
+				exitCode = runDownload(downloadConfigPath, mergeDirOnly, mergeOnlyMode, headless, keepOpen,
+						interPageDelay);
+				return;
+			}
+
 			List<MangaInfo> list = loadList(listPath);
 			if (list.isEmpty()) {
 				log.error("漫畫清單為空，請編輯 manga-list.json 或 manga-list.txt");
@@ -154,6 +181,7 @@ public class Main {
 				------------------
 				java -jar manga-update-checker.jar [選項]
 
+				【檢查更新】
 				  --list=PATH      漫畫清單 (預設先找 manga-list.json，沒有再用 manga-list.txt)
 				  --days=N         最近 N 天內視為有更新 (預設 3)
 				  --headless       無頭模式 (初次解 Cloudflare 建議勿加)
@@ -162,7 +190,85 @@ public class Main {
 				  --report=PATH    報告輸出檔
 				  --no-mail        不要寄 Gmail（預設會嘗試寄信，需 mail.properties 或環境變數）
 				  --mail           明確開啟寄信（預設已開啟，與 --no-mail 同時出現時以最後一個為準）
+
+				【下載圖片】
+				  --download       依 manga-download.json 下載（與更新檢查分開設定）
+				  --download-config=PATH  下載設定檔路徑（預設 manga-download.json）
+				  --merge-only           依 manga-download.json 合併已下載章節（推薦，免 CLI 中文路徑）
+				  --merge-dir=PATH       僅合併指定章節資料夾；PATH 可用 @merge-target.txt（UTF-8 一行路徑）
 				""");
+	}
+
+	private static int runDownload(
+			Path configPath,
+			Path mergeDirOnly,
+			boolean mergeOnlyMode,
+			boolean headless,
+			boolean keepOpen,
+			int interPageDelay) throws Exception {
+		MangaDownloadConfig cfg = MangaDownloadConfigLoader.load(configPath);
+
+		if (mergeOnlyMode) {
+			if (cfg.getItems().isEmpty()) {
+				log.error("下載清單為空，請編輯 manga-download.json");
+				return 2;
+			}
+			try (HappyMhScraper scraper = new HappyMhScraper(headless, Paths.get("browser-data"))) {
+				scraper.setKeepPagesOpen(keepOpen);
+				log.info("僅合併模式（依設定檔尋找 {} 下已下載章節）", cfg.getOutputDir());
+				MangaMergeRunner.runFromConfig(scraper, cfg);
+			}
+			System.out.println("合併流程結束，請至 " + Paths.get(cfg.getOutputDir()).toAbsolutePath() + " 查看 merged.jpg");
+			return 0;
+		}
+
+		if (mergeDirOnly != null) {
+			if (!cfg.isMergeVertical()) {
+				log.warn("manga-download.json 的 mergeVertical 為 false，仍將嘗試合併");
+			}
+			try (HappyMhScraper scraper = new HappyMhScraper(headless, Paths.get("browser-data"))) {
+				scraper.setKeepPagesOpen(keepOpen);
+				var merge = new VerticalChapterMerger.MergeSettings(
+						true,
+						cfg.isDeletePartsAfterMerge(),
+						cfg.getMergedFileName(),
+						cfg.getMergeStripMaxHeight(),
+						(float) cfg.getMergeJpegQuality());
+				log.info("僅合併模式：{}", mergeDirOnly.toAbsolutePath());
+				scraper.mergeChapterDirectory(mergeDirOnly, merge);
+			}
+			System.out.println("合併完成：" + mergeDirOnly.toAbsolutePath());
+			return 0;
+		}
+
+		if (cfg.getItems().isEmpty()) {
+			log.error("下載清單為空，請編輯 manga-download.json");
+			return 2;
+		}
+		log.info("下載模式：{} 部漫畫 → {}", cfg.getItems().size(), cfg.getOutputDir());
+
+		int totalImages;
+		try (HappyMhScraper scraper = new HappyMhScraper(headless, Paths.get("browser-data"))) {
+			scraper.setKeepPagesOpen(keepOpen);
+			scraper.setInterPageDelayMs(interPageDelay);
+			MangaImageDownloader downloader = new MangaImageDownloader(scraper, cfg);
+			totalImages = downloader.runAll();
+
+			if (keepOpen && !headless) {
+				System.out.println();
+				System.out.println(">>> --keep-open 模式：瀏覽器保持開啟，按 Enter 鍵後關閉 <<<");
+				try {
+					System.in.read();
+				} catch (Exception ignore) {
+					// no-op
+				}
+			}
+		}
+
+		System.out.println();
+		System.out.println("===== 下載完成 =====");
+		System.out.println("共儲存 " + totalImages + " 張圖片至：" + Paths.get(cfg.getOutputDir()).toAbsolutePath());
+		return totalImages > 0 ? 0 : 1;
 	}
 
 	/* ====================================================================== *
@@ -331,9 +437,7 @@ public class Main {
 		sb.append(" - ").append(r.displayTitle()).append('\n');
 		sb.append("     最新章節：").append(nz(r.getLatestChapter())).append('\n');
 		sb.append("     更新時間：").append(dateStr).append('\n');
-		if (r.getLatestChapterUrl() != null) {
-			sb.append("     章節連結：").append(r.getLatestChapterUrl()).append('\n');
-		}
+		sb.append("     網址：").append(ReaderPageUrl.forReport(r)).append('\n');
 	}
 
 	private static String nz(String s) {
