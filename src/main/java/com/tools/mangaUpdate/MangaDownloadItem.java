@@ -93,6 +93,8 @@ public class MangaDownloadItem {
 			return false;
 		}
 		String u = url.toLowerCase();
-		return u.contains("/reads/") || u.contains("/mangaread/");
+		return u.contains("/reads/") || u.contains("/mangaread/")
+				|| WebtoonsScraper.isWebtoonViewerUrl(url)
+				|| HipMhScraper.isHipMhChapterUrl(url);
 	}
 }

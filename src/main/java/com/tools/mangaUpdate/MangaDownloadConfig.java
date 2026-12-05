@@ -14,11 +14,23 @@ public class MangaDownloadConfig {
 	/** 下載根目錄（每部漫畫會再建子資料夾）。 */
 	private String outputDir = "./downloads";
 
-	/** 每話之間停留毫秒（避免請求過快）。 */
-	private int chapterDelayMs = 3000;
+	/** 每話之間停留毫秒（預設偏像讀完一話再換下一話）。 */
+	private int chapterDelayMs = 8000;
 
-	/** 每張圖之間停留毫秒。 */
-	private int imageDelayMs = 300;
+	/** 每張圖／每次捲動之間停留毫秒（預設偏像往下滑閱讀）。 */
+	private int imageDelayMs = 1000;
+
+	/**
+	 * 延遲隨機抖動毫秒：實際等待約 {@code delay ± jitter/2}，避免固定節拍。
+	 * 設 0 關閉抖動。
+	 */
+	private int delayJitterMs = 400;
+
+	/**
+	 * 是否模擬閱讀捲動（進頁後停一下、逐張 scrollIntoView，再下載）。
+	 * Webtoons／HappyMh 下載都會套用。
+	 */
+	private boolean humanLikeScroll = true;
 
 	/**
 	 * 是否將每話的多張切片垂直合併成長圖（韓漫直向閱讀）。
@@ -71,6 +83,22 @@ public class MangaDownloadConfig {
 
 	public void setImageDelayMs(int imageDelayMs) {
 		this.imageDelayMs = imageDelayMs;
+	}
+
+	public int getDelayJitterMs() {
+		return delayJitterMs;
+	}
+
+	public void setDelayJitterMs(int delayJitterMs) {
+		this.delayJitterMs = delayJitterMs;
+	}
+
+	public boolean isHumanLikeScroll() {
+		return humanLikeScroll;
+	}
+
+	public void setHumanLikeScroll(boolean humanLikeScroll) {
+		this.humanLikeScroll = humanLikeScroll;
 	}
 
 	public boolean isMergeVertical() {

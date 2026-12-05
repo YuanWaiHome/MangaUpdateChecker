@@ -9,6 +9,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 
@@ -58,6 +59,7 @@ public class Main {
 		boolean headless = false;
 		boolean keepOpen = false;
 		int interPageDelay = 0;
+		int threads = 3;
 		Path reportPath = null;
 		boolean sendMail = true;
 
@@ -87,6 +89,8 @@ public class Main {
 				sendMail = true;
 			} else if (arg.startsWith("--delay=")) {
 				interPageDelay = Integer.parseInt(arg.substring("--delay=".length()));
+			} else if (arg.startsWith("--threads=")) {
+				threads = Integer.parseInt(arg.substring("--threads=".length()));
 			} else if (arg.startsWith("--report=")) {
 				reportPath = Paths.get(arg.substring("--report=".length()));
 			} else if (arg.equals("-h") || arg.equals("--help")) {
@@ -114,16 +118,34 @@ public class Main {
 				exitCode = 2;
 				return;
 			}
-			log.info("讀入 {} 筆漫畫，將檢查最近 {} 天內的更新", list.size(), days);
 
-			List<UpdateResult> results = new ArrayList<>();
+			// --keep-open 需要在同一個 thread 等待使用者輸入，不可並行
+			if (keepOpen && threads > 1) {
+				log.info("--keep-open 已啟用，強制使用單執行緒模式");
+				threads = 1;
+			}
+			int effectiveThreads = Math.max(1, Math.min(threads, list.size()));
+
+			if (effectiveThreads > 1) {
+				log.info("讀入 {} 筆漫畫，將以 {} 個 worker 並行檢查最近 {} 天內的更新",
+						list.size(), effectiveThreads, days);
+			} else {
+				log.info("讀入 {} 筆漫畫，將檢查最近 {} 天內的更新", list.size(), days);
+			}
+
+			List<UpdateResult> results;
 			try (HappyMhScraper scraper = new HappyMhScraper(headless, Paths.get("browser-data"))) {
 				scraper.setKeepPagesOpen(keepOpen);
 				scraper.setInterPageDelayMs(interPageDelay);
-				for (int i = 0; i < list.size(); i++) {
-					MangaInfo m = list.get(i);
-					log.info("[{} / {}] {}", i + 1, list.size(), m.displayName());
-					results.add(scraper.check(m, days));
+				if (effectiveThreads > 1) {
+					results = runParallelCheck(list, days, headless, effectiveThreads, interPageDelay, scraper);
+				} else {
+					results = new ArrayList<>();
+					for (int i = 0; i < list.size(); i++) {
+						MangaInfo m = list.get(i);
+						log.info("[{} / {}] {}", i + 1, list.size(), m.displayName());
+						results.add(scraper.check(m, days));
+					}
 				}
 
 				String report = buildReport(results, days);
@@ -184,8 +206,10 @@ public class Main {
 				【檢查更新】
 				  --list=PATH      漫畫清單 (預設先找 manga-list.json，沒有再用 manga-list.txt)
 				  --days=N         最近 N 天內視為有更新 (預設 3)
+				  --threads=N      並行 worker 數量 (預設 3)；設 1 可回到單執行緒循序模式
+				                   每個 worker 開一個獨立 Chromium context，會共用主 context 的 cookies
 				  --headless       無頭模式 (初次解 Cloudflare 建議勿加)
-				  --keep-open      跑完不要自動關閉瀏覽器，按 Enter 才結束 (除錯用)
+				  --keep-open      跑完不要自動關閉瀏覽器，按 Enter 才結束 (除錯用；自動退為單執行緒)
 				  --delay=MS       每頁之間額外停留多少毫秒，方便人眼確認頁面 (預設 0)
 				  --report=PATH    報告輸出檔
 				  --no-mail        不要寄 Gmail（預設會嘗試寄信，需 mail.properties 或環境變數）
@@ -247,11 +271,19 @@ public class Main {
 		}
 		log.info("下載模式：{} 部漫畫 → {}", cfg.getItems().size(), cfg.getOutputDir());
 
+		boolean hasWebtoons = cfg.getItems().stream()
+				.anyMatch(it -> WebtoonsScraper.isWebtoonUrl(it.getUrl()));
+		boolean hasHipMh = cfg.getItems().stream()
+				.anyMatch(it -> HipMhScraper.isHipMhUrl(it.getUrl()));
+
 		int totalImages;
+		WebtoonsScraper webtoonsScraper = hasWebtoons ? new WebtoonsScraper(headless) : null;
+		HipMhScraper hipMhScraper = hasHipMh ? new HipMhScraper() : null;
 		try (HappyMhScraper scraper = new HappyMhScraper(headless, Paths.get("browser-data"))) {
 			scraper.setKeepPagesOpen(keepOpen);
 			scraper.setInterPageDelayMs(interPageDelay);
-			MangaImageDownloader downloader = new MangaImageDownloader(scraper, cfg);
+			MangaImageDownloader downloader = new MangaImageDownloader(
+					scraper, webtoonsScraper, hipMhScraper, cfg);
 			totalImages = downloader.runAll();
 
 			if (keepOpen && !headless) {
@@ -263,12 +295,114 @@ public class Main {
 					// no-op
 				}
 			}
+		} finally {
+			if (webtoonsScraper != null) {
+				webtoonsScraper.close();
+			}
+			if (hipMhScraper != null) {
+				hipMhScraper.close();
+			}
 		}
 
 		System.out.println();
 		System.out.println("===== 下載完成 =====");
 		System.out.println("共儲存 " + totalImages + " 張圖片至：" + Paths.get(cfg.getOutputDir()).toAbsolutePath());
 		return totalImages > 0 ? 0 : 1;
+	}
+
+	/* ====================================================================== *
+	 * 並行更新檢查
+	 * ====================================================================== */
+
+	/**
+	 * 以多個 Playwright worker 並行執行更新檢查。
+	 *
+	 * <ul>
+	 *   <li>Worker 0 在呼叫端 thread（main thread）執行，直接使用 primaryScraper，保有 persistent context。</li>
+	 *   <li>Worker 1..N-1 各自在獨立 thread 建立並執行 {@link HappyMhScraper#createWorker}，
+	 *       並注入從 primaryScraper 匯出的 storage state（含 Cloudflare cookies）。</li>
+	 * </ul>
+	 *
+	 * @param list          全部漫畫清單
+	 * @param days          「最近幾天內」閥值
+	 * @param headless      是否無頭模式
+	 * @param n             實際 worker 數（已 clamp 到 list.size()）
+	 * @param interPageDelay 每頁間延遲毫秒
+	 * @param primaryScraper 已建立的主 scraper（必須在呼叫端 thread 上執行）
+	 * @return 結果清單（順序與 list 分 bucket 交錯，不保證與原始 list 完全一致，但報告會自行排序）
+	 */
+	private static List<UpdateResult> runParallelCheck(
+			List<MangaInfo> list, int days, boolean headless, int n,
+			int interPageDelay, HappyMhScraper primaryScraper) throws InterruptedException {
+
+		String storageState = primaryScraper.exportStorageState();
+		List<List<MangaInfo>> buckets = splitIntoBuckets(list, n);
+
+		@SuppressWarnings("unchecked")
+		List<UpdateResult>[] bucketResults = new List[n];
+		Throwable[] threadErrors = new Throwable[n];
+
+		// Worker 1..N-1 各自在獨立 thread 執行
+		Thread[] workerThreads = new Thread[n - 1];
+		for (int i = 1; i < n; i++) {
+			final int wi = i;
+			final List<MangaInfo> bucket = buckets.get(wi);
+			workerThreads[wi - 1] = new Thread(() -> {
+				try (HappyMhScraper ws = HappyMhScraper.createWorker(headless, storageState)) {
+					ws.setInterPageDelayMs(interPageDelay);
+					List<UpdateResult> sub = new ArrayList<>();
+					for (int j = 0; j < bucket.size(); j++) {
+						MangaInfo m = bucket.get(j);
+						log.info("[W{} {}/{}] {}", wi, j + 1, bucket.size(), m.displayName());
+						sub.add(ws.check(m, days));
+					}
+					bucketResults[wi] = sub;
+				} catch (Throwable e) {
+					threadErrors[wi] = e;
+					log.error("Worker {} 發生錯誤", wi, e);
+				}
+			}, "manga-worker-" + wi);
+		}
+
+		for (Thread t : workerThreads) {
+			t.start();
+		}
+
+		// Worker 0：在目前 thread（main thread）用 primaryScraper 執行，符合 Playwright thread 親和性
+		List<MangaInfo> primaryBucket = buckets.get(0);
+		List<UpdateResult> primaryResults = new ArrayList<>();
+		for (int j = 0; j < primaryBucket.size(); j++) {
+			MangaInfo m = primaryBucket.get(j);
+			log.info("[W0 {}/{}] {}", j + 1, primaryBucket.size(), m.displayName());
+			primaryResults.add(primaryScraper.check(m, days));
+		}
+		bucketResults[0] = primaryResults;
+
+		for (Thread t : workerThreads) {
+			t.join();
+		}
+
+		List<UpdateResult> merged = new ArrayList<>(list.size());
+		for (List<UpdateResult> bucket : bucketResults) {
+			if (bucket != null) {
+				merged.addAll(bucket);
+			}
+		}
+		return merged;
+	}
+
+	/**
+	 * 將清單以 round-robin 方式分成 n 桶，讓各 worker 工作量均等。
+	 */
+	private static List<List<MangaInfo>> splitIntoBuckets(List<MangaInfo> list, int n) {
+		List<List<MangaInfo>> buckets = new ArrayList<>(n);
+		for (int i = 0; i < n; i++) {
+			buckets.add(new ArrayList<>());
+		}
+		for (int i = 0; i < list.size(); i++) {
+			buckets.get(i % n).add(list.get(i));
+		}
+		return buckets;
 	}
 
 	/* ====================================================================== *

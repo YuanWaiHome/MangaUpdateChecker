@@ -17,6 +17,7 @@ import org.slf4j.LoggerFactory;
 
 import com.microsoft.playwright.APIRequestContext;
 import com.microsoft.playwright.APIResponse;
+import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Locator;
@@ -55,6 +56,8 @@ public class HappyMhScraper implements AutoCloseable {
 	private static final int CF_WAIT_SECONDS = 180;
 
 	private final Playwright playwright;
+	/** 非 persistent context 模式時持有的 Browser 物件；persistent context 模式為 null。 */
+	private final Browser browser;
 	private final BrowserContext context;
 	private final boolean headless;
 	/** 抓完一頁是否保留分頁不關閉（用來除錯）。 */
@@ -65,6 +68,7 @@ public class HappyMhScraper implements AutoCloseable {
 	public HappyMhScraper(boolean headless, Path userDataDir) {
 		this.headless = headless;
 		this.playwright = Playwright.create();
+		this.browser = null;
 		BrowserType.LaunchPersistentContextOptions opt = new BrowserType.LaunchPersistentContextOptions()
 				.setHeadless(headless)
 				.setUserAgent(DEFAULT_UA)
@@ -80,6 +84,54 @@ public class HappyMhScraper implements AutoCloseable {
 						"--no-sandbox"));
 		this.context = playwright.chromium().launchPersistentContext(userDataDir, opt);
 		log.info("Playwright 啟動完成（手機模式，headless={}，user-data={}）", headless, userDataDir);
+	}
+
+	private HappyMhScraper(Playwright playwright, Browser browser, BrowserContext context, boolean headless) {
+		this.playwright = playwright;
+		this.browser = browser;
+		this.context = context;
+		this.headless = headless;
+	}
+
+	/**
+	 * 建立 worker 用的 scraper：使用獨立的 Browser + BrowserContext（非 persistent），
+	 * 並從主 scraper 匯出的 storage state（含 Cloudflare cookies）注入，避免重複驗證。
+	 *
+	 * <p><b>必須在該 scraper 使用的 thread 上建立，不可跨 thread 傳遞。</b>
+	 *
+	 * @param headless     是否無頭模式
+	 * @param storageState 由 {@link #exportStorageState()} 取得的 JSON 字串；為 null 時略過注入
+	 */
+	public static HappyMhScraper createWorker(boolean headless, String storageState) {
+		Playwright pw = Playwright.create();
+		Browser br = pw.chromium().launch(new BrowserType.LaunchOptions()
+				.setHeadless(headless)
+				.setArgs(List.of(
+						"--disable-blink-features=AutomationControlled",
+						"--no-sandbox")));
+		Browser.NewContextOptions ctxOpts = new Browser.NewContextOptions()
+				.setUserAgent(DEFAULT_UA)
+				.setViewportSize(VIEWPORT_W, VIEWPORT_H)
+				.setDeviceScaleFactor(DEVICE_SCALE)
+				.setIsMobile(true)
+				.setHasTouch(true)
+				.setLocale("zh-TW")
+				.setTimezoneId("Asia/Taipei")
+				.setIgnoreHTTPSErrors(true);
+		if (storageState != null && !storageState.isBlank()) {
+			ctxOpts.setStorageState(storageState);
+		}
+		BrowserContext ctx = br.newContext(ctxOpts);
+		log.info("Playwright Worker 啟動（手機模式，headless={}，已帶入 cookies）", headless);
+		return new HappyMhScraper(pw, br, ctx, headless);
+	}
+
+	/**
+	 * 將目前 context 的 cookies 與 localStorage 匯出成 JSON 字串，
+	 * 供 {@link #createWorker} 注入新 context 使用。
+	 */
+	public String exportStorageState() {
+		return context.storageState();
 	}
 
 	/** 預設值：可見模式，使用者資料夾在 ./browser-data。 */
@@ -107,6 +159,13 @@ public class HappyMhScraper implements AutoCloseable {
 			context.close();
 		} catch (Exception e) {
 			log.warn("關閉 context 失敗：{}", e.getMessage());
+		}
+		if (browser != null) {
+			try {
+				browser.close();
+			} catch (Exception e) {
+				log.warn("關閉 browser 失敗：{}", e.getMessage());
+			}
 		}
 		try {
 			playwright.close();
@@ -339,8 +398,9 @@ public class HappyMhScraper implements AutoCloseable {
 		Map<String, Object> data = (Map<String, Object>) page.evaluate(EXTRACTOR_JS);
 		Object debug = data.get("debug");
 		if (debug instanceof Map<?, ?> dbg) {
-			log.info("   章節萃取：mangaKeys={} chapterListRoot={}",
-					dbg.get("mangaKeys"), dbg.get("chapterListRoot"));
+			log.info("   章節萃取：mangaKeys={} chapterListRoot={} scopedMangaread={} documentMangaread={}",
+					dbg.get("mangaKeys"), dbg.get("chapterListRoot"),
+					dbg.get("scopedMangaread"), dbg.get("documentMangaread"));
 		}
 		List<Map<String, Object>> raw =
 				(List<Map<String, Object>>) data.getOrDefault("candidates", List.of());
@@ -353,7 +413,82 @@ public class HappyMhScraper implements AutoCloseable {
 				chapters.add(new ChapterRef(i++, title, url));
 			}
 		}
+		if (chapters.isEmpty()) {
+			logChapterLinkDiagnostics(page);
+		}
 		return chapters;
+	}
+
+	@SuppressWarnings("unchecked")
+	private void logChapterLinkDiagnostics(Page page) {
+		try {
+			Map<String, Object> diag = (Map<String, Object>) page.evaluate("""
+					() => {
+					  const keys = new Set();
+					  try {
+					    if (typeof MIP !== 'undefined' && MIP.getData) {
+					      const c = MIP.getData('serie_code');
+					      if (c != null && String(c).length > 0) keys.add(String(c));
+					    }
+					  } catch (e) { /* ignore */ }
+					  const m = location.pathname.match(/\\/manga\\/([^/?#]+)/);
+					  if (m && m[1]) keys.add(m[1]);
+					  function belongs(href) {
+					    if (keys.size === 0) return true;
+					    for (const k of keys) {
+					      if (href.includes('/mangaread/' + k + '/')) return true;
+					      if (href.includes('/mangaread/' + k + '?')) return true;
+					    }
+					    return false;
+					  }
+					  const samples = [];
+					  let excluded = 0;
+					  let belongsCount = 0;
+					  for (const a of document.querySelectorAll('a[href*="mangaread"]')) {
+					    const href = a.href || '';
+					    if (!belongs(href)) continue;
+					    belongsCount++;
+					    let inRec = false;
+					    try {
+					      const rec = a.closest(
+					          '[class*="recommend"], [class*="Recommend"], [class*="similar"], ' +
+					          '[class*="guess"], [class*="Guess"], aside');
+					      if (rec) {
+					        const header = rec.querySelector(
+					            'h2, h3, h4, [class*="SectionTitle"], [class*="sectionTitle"], [class*="title"]');
+					        const label = ((header && (header.innerText || header.textContent)) || '')
+					            .replace(/\\s+/g, ' ').trim().slice(0, 120);
+					        const aria = (rec.getAttribute && rec.getAttribute('aria-label')) || '';
+					        const block = (label + ' ' + aria).trim();
+					        if (/你可能也会喜欢|猜你喜欢|相关推荐|推荐阅读|大家在看|更多推荐/i.test(block)) {
+					          inRec = true;
+					        }
+					      }
+					    } catch (e) { /* ignore */ }
+					    if (inRec) excluded++;
+					    if (samples.length < 6) {
+					      samples.push({
+					        href: href.slice(0, 160),
+					        excluded: inRec,
+					        text: ((a.innerText || a.textContent || '') + '').replace(/\\s+/g, ' ').trim().slice(0, 50)
+					      });
+					    }
+					  }
+					  return {
+					    mangaKeys: Array.from(keys),
+					    mangareadTotal: document.querySelectorAll('a[href*="mangaread"]').length,
+					    belongsTotal: belongsCount,
+					    excludedInRecommend: excluded,
+					    samples: samples
+					  };
+					}
+					""");
+			log.warn("   章節連結診斷：keys={} mangaread={} belongs={} excludedInRecommend={} samples={}",
+					diag.get("mangaKeys"), diag.get("mangareadTotal"),
+					diag.get("belongsTotal"), diag.get("excludedInRecommend"), diag.get("samples"));
+		} catch (Exception e) {
+			log.debug("章節診斷失敗：{}", e.getMessage());
+		}
 	}
 
 	private static List<ChapterRef> mergeChapterLists(List<ChapterRef> first, List<ChapterRef> second) {
@@ -479,13 +614,24 @@ public class HappyMhScraper implements AutoCloseable {
 		try {
 			page = context.newPage();
 			page.navigate("about:blank");
-			VerticalChapterMerger.mergeIfEnabled(chapterDir, settings, page);
+			List<Path> merged = VerticalChapterMerger.mergeIfEnabled(chapterDir, settings, page);
+			if (merged.isEmpty() || settings.deletePartsAfterMerge()) {
+				return;
+			}
+			try {
+				VerticalChapterMerger.convertSlicesToJpeg(
+						chapterDir, settings.mergedBaseName(), page, settings.jpegQuality());
+			} catch (Exception e) {
+				log.error("   切片轉 JPG 失敗（長圖已保留）：{}", e.getMessage());
+				log.debug("切片轉檔詳情", e);
+			}
 		} finally {
 			closePageIfNeeded(page);
 		}
 	}
 
-	public List<Path> downloadChapter(String chapterUrl, Path outputDir, int imageDelayMs) throws Exception {
+	public List<Path> downloadChapter(String chapterUrl, Path outputDir,
+			int imageDelayMs, int delayJitterMs, boolean humanLikeScroll) throws Exception {
 		Files.createDirectories(outputDir);
 		Map<String, byte[]> capturedFromBrowser = new ConcurrentHashMap<>();
 		Page page = null;
@@ -505,7 +651,7 @@ public class HappyMhScraper implements AutoCloseable {
 			}
 			scrollForLazyImages(page);
 			waitPageReady(page);
-			page.waitForTimeout(2000);
+			DownloadPace.pause(page, humanLikeScroll ? 1500 : 800, delayJitterMs);
 
 			@SuppressWarnings("unchecked")
 			List<String> imageUrls = (List<String>) page.evaluate(CHAPTER_IMAGES_JS);
@@ -513,8 +659,8 @@ public class HappyMhScraper implements AutoCloseable {
 				log.warn("   未找到漫畫圖片：{}", chapterUrl);
 				return List.of();
 			}
-			log.info("   找到 {} 張圖片（瀏覽器已攔截 {} 筆 CDN 回應）",
-					imageUrls.size(), capturedFromBrowser.size());
+			log.info("   找到 {} 張圖片（瀏覽器已攔截 {} 筆 CDN 回應，humanLikeScroll={}）",
+					imageUrls.size(), capturedFromBrowser.size(), humanLikeScroll);
 			log.info("   開始寫入磁碟（共 {} 張，請稍候）…", imageUrls.size());
 
 			APIRequestContext request = context.request();
@@ -523,9 +669,28 @@ public class HappyMhScraper implements AutoCloseable {
 			String fmt = "%0" + Math.max(3, digits) + "d";
 			int fail403 = 0;
 			int progressStep = Math.max(10, imageUrls.size() / 20);
+			int readingEvery = 6 + java.util.concurrent.ThreadLocalRandom.current().nextInt(5);
 
 			for (int i = 0; i < imageUrls.size(); i++) {
 				String imgUrl = imageUrls.get(i);
+				if (humanLikeScroll) {
+					try {
+						page.evaluate("""
+								(i) => {
+								  const imgs = document.querySelectorAll('img');
+								  // best-effort: scroll roughly by index among manga images
+								  const candidates = Array.from(imgs).filter(img => {
+								    const s = img.currentSrc || img.src || '';
+								    return s.includes('http') && img.naturalWidth > 100;
+								  });
+								  const el = candidates[i] || imgs[i];
+								  if (el) el.scrollIntoView({ block: 'center', behavior: 'instant' });
+								}
+								""", i);
+						DownloadPace.pause(page, Math.max(200, imageDelayMs / 3), delayJitterMs / 2);
+					} catch (Exception ignore) { }
+				}
+
 				String ext = guessExtension(imgUrl);
 				Path dest = outputDir.resolve(String.format(fmt, i + 1) + ext);
 
@@ -543,8 +708,9 @@ public class HappyMhScraper implements AutoCloseable {
 				if (done == imageUrls.size() || done % progressStep == 0) {
 					log.info("   進度 {}/{}（已成功 {} 張）", done, imageUrls.size(), saved.size());
 				}
-				if (imageDelayMs > 0 && i < imageUrls.size() - 1) {
-					page.waitForTimeout(imageDelayMs);
+				if (i < imageUrls.size() - 1) {
+					DownloadPace.pause(page, imageDelayMs, delayJitterMs);
+					DownloadPace.pausePageExtra(page, DownloadPace.readingPauseMs(done, readingEvery));
 				}
 			}
 			if (fail403 > 0 && saved.isEmpty()) {
@@ -1497,11 +1663,27 @@ public class HappyMhScraper implements AutoCloseable {
 			  }
 
 			  function isInExcludedSection(el) {
-			    let p = el;
-			    for (let d = 0; d < 18 && p; d++) {
-			      const text = ((p.getAttribute && p.getAttribute('aria-label')) || '')
-			          + ' ' + ((p.innerText || '').slice(0, 400));
-			      if (/你可能也会喜欢|猜你喜欢|相关推荐|推荐阅读|大家在看|更多推荐/i.test(text)) return true;
+			    if (!el || !el.closest) return false;
+			    const rec = el.closest(
+			        '[class*="recommend"], [class*="Recommend"], [class*="similar"], ' +
+			        '[class*="guess"], [class*="Guess"], aside');
+			    if (rec) {
+			      const header = rec.querySelector(
+			          'h2, h3, h4, [class*="SectionTitle"], [class*="sectionTitle"], [class*="title"]');
+			      const label = ((header && (header.innerText || header.textContent)) || '')
+			          .replace(/\\s+/g, ' ').trim().slice(0, 120);
+			      const aria = (rec.getAttribute && rec.getAttribute('aria-label')) || '';
+			      const block = (label + ' ' + aria).trim();
+			      if (/你可能也会喜欢|猜你喜欢|相关推荐|推荐阅读|大家在看|更多推荐/i.test(block)) {
+			        return true;
+			      }
+			    }
+			    let p = el.parentElement;
+			    for (let d = 0; d < 10 && p; d++) {
+			      const aria = (p.getAttribute && p.getAttribute('aria-label')) || '';
+			      if (/你可能也会喜欢|猜你喜欢|相关推荐|推荐阅读|大家在看|更多推荐/i.test(aria)) {
+			        return true;
+			      }
 			      p = p.parentElement;
 			    }
 			    return false;
@@ -1571,9 +1753,7 @@ public class HappyMhScraper implements AutoCloseable {
 			    return null;
 			  }
 
-			  function collectChapterLinks() {
-			    const root = findChapterListRoot();
-			    const scope = root || document;
+			  function collectChapterLinksInScope(scope) {
 			    const selectors = [
 			      "a[href*='/mangaread/']",
 			      "a[href*='mangaread']",
@@ -1589,7 +1769,7 @@ public class HappyMhScraper implements AutoCloseable {
 			    for (const sel of selectors) {
 			      for (const link of scope.querySelectorAll(sel)) {
 			        if (isInExcludedSection(link)) continue;
-			        const href = (link.getAttribute('href') || '') + (link.href || '');
+			        const href = link.href || link.getAttribute('href') || '';
 			        if (!href || !isChapterReadHref(href)) continue;
 			        if (seen.has(link.href)) continue;
 			        seen.add(link.href);
@@ -1600,7 +1780,7 @@ public class HappyMhScraper implements AutoCloseable {
 			    if (out.length === 0) {
 			      for (const link of scope.querySelectorAll('a[href]')) {
 			        if (isInExcludedSection(link)) continue;
-			        const h = (link.getAttribute('href') || '') + (link.href || '');
+			        const h = link.href || link.getAttribute('href') || '';
 			        if (!isChapterReadHref(h)) continue;
 			        if (seen.has(link.href)) continue;
 			        seen.add(link.href);
@@ -1609,6 +1789,16 @@ public class HappyMhScraper implements AutoCloseable {
 			      }
 			    }
 			    return out;
+			  }
+
+			  /** 虛擬列表的 mangaread 連結有時掛在 chapterListRoot 外，scoped 為 0 時改搜整頁。 */
+			  function collectChapterLinks() {
+			    const root = findChapterListRoot();
+			    if (root) {
+			      const scoped = collectChapterLinksInScope(root);
+			      if (scoped.length > 0) return scoped;
+			    }
+			    return collectChapterLinksInScope(document);
 			  }
 
 			  function mergeCandidate(byUrl, url, chapterTitle, dateText) {
@@ -1664,18 +1854,27 @@ public class HappyMhScraper implements AutoCloseable {
 			  }
 
 			  function enrichFromListItemTitles(byUrl) {
+			    const titlePattern = /第\\s*[0-9０-９]+\\s*[话話章]/;
+			    function enrichInScope(scope) {
+			      const titleEls = scope.querySelectorAll(
+			          '[class*="ListItemText-primary"], .MuiListItemText-primary');
+			      for (const span of titleEls) {
+			        if (isInExcludedSection(span)) continue;
+			        const t = normalizeZW((span.innerText || span.textContent || '').trim())
+			            .replace(/\\s+/g, ' ');
+			        if (t.length < 2 || SKIP_CHAPTER_TITLE.test(t)) continue;
+			        if (!titlePattern.test(t)) continue;
+			        const href = findReadUrlNear(span);
+			        if (!href || !isChapterReadHref(href)) continue;
+			        mergeCandidate(byUrl, href, t.slice(0, 120), null);
+			      }
+			    }
 			    const root = findChapterListRoot();
-			    const titleEls = (root || document).querySelectorAll(
-			        '[class*="ListItemText-primary"], .MuiListItemText-primary');
-			    for (const span of titleEls) {
-			      if (isInExcludedSection(span)) continue;
-			      const t = normalizeZW((span.innerText || span.textContent || '').trim())
-			          .replace(/\\s+/g, ' ');
-			      if (t.length < 2 || SKIP_CHAPTER_TITLE.test(t)) continue;
-			      if (!/第\\s*[0-9０-９]+\\s*[话話]/.test(t)) continue;
-			      const href = findReadUrlNear(span);
-			      if (!href || !isChapterReadHref(href)) continue;
-			      mergeCandidate(byUrl, href, t.slice(0, 120), null);
+			    if (root) {
+			      enrichInScope(root);
+			    }
+			    if (byUrl.size === 0) {
+			      enrichInScope(document);
 			    }
 			  }
 
@@ -1694,9 +1893,13 @@ public class HappyMhScraper implements AutoCloseable {
 			  const candidates = Array.from(byUrl.values());
 
 			  const bodyT = normalizeZW((document.body && document.body.innerText) ? document.body.innerText : '');
+			  const listRoot = findChapterListRoot();
 			  const debug = {
 			    mangaKeys: Array.from(getMangaKeys()),
-			    chapterListRoot: !!findChapterListRoot(),
+			    chapterListRoot: !!listRoot,
+			    scopedMangaread: listRoot
+			        ? listRoot.querySelectorAll('a[href*=\"mangaread\"]').length : 0,
+			    documentMangaread: document.querySelectorAll('a[href*=\"mangaread\"]').length,
 			    readsAnchors: document.querySelectorAll("a[href*='/reads/']").length,
 			    readLikeAnchors: document.querySelectorAll('a[href*=\"read\"]').length,
 			    hasUpdateTimeInBody: bodyT.includes('更新时间') || bodyT.includes('更新時間'),

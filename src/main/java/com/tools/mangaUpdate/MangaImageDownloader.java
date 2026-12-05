@@ -10,17 +10,39 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * 依 {@link MangaDownloadConfig} 使用 {@link HappyMhScraper} 下載漫畫圖片。
+ * 依 {@link MangaDownloadConfig} 下載漫畫圖片。
+ * HappyMh URL 使用 {@link HappyMhScraper}；Webtoons URL 使用 {@link WebtoonsScraper}；
+ * 嬉皮漫畫 URL 使用 {@link HipMhScraper}。
  */
 public class MangaImageDownloader {
 
 	private static final Logger log = LoggerFactory.getLogger(MangaImageDownloader.class);
 
+	private enum Site {
+		HIPMH, WEBTOONS, HAPPYMH
+	}
+
 	private final HappyMhScraper scraper;
+	/** 若設定中無 Webtoons 項目可為 null。 */
+	private final WebtoonsScraper webtoonsScraper;
+	/** 若設定中無嬉皮漫畫項目可為 null。 */
+	private final HipMhScraper hipMhScraper;
 	private final MangaDownloadConfig config;
 
 	public MangaImageDownloader(HappyMhScraper scraper, MangaDownloadConfig config) {
+		this(scraper, null, null, config);
+	}
+
+	public MangaImageDownloader(HappyMhScraper scraper, WebtoonsScraper webtoonsScraper,
+			MangaDownloadConfig config) {
+		this(scraper, webtoonsScraper, null, config);
+	}
+
+	public MangaImageDownloader(HappyMhScraper scraper, WebtoonsScraper webtoonsScraper,
+			HipMhScraper hipMhScraper, MangaDownloadConfig config) {
 		this.scraper = scraper;
+		this.webtoonsScraper = webtoonsScraper;
+		this.hipMhScraper = hipMhScraper;
 		this.config = config;
 	}
 
@@ -41,17 +63,31 @@ public class MangaImageDownloader {
 	}
 
 	private int downloadItem(MangaDownloadItem item, Path rootDir) throws Exception {
+		Site site = siteOf(item.getUrl());
+		if (site == Site.WEBTOONS && webtoonsScraper == null) {
+			log.error("偵測到 Webtoons URL 但 WebtoonsScraper 尚未初始化，請確認程式邏輯：{}", item.getUrl());
+			return 0;
+		}
+		if (site == Site.HIPMH && hipMhScraper == null) {
+			log.error("偵測到嬉皮漫畫 URL 但 HipMhScraper 尚未初始化，請確認程式邏輯：{}", item.getUrl());
+			return 0;
+		}
 		VerticalChapterMerger.MergeSettings merge = resolveMergeSettings(item);
+
 		if (item.isChapterPageUrl()) {
 			String folder = sanitizeDirName(item.displayName());
 			Path chapterDir = rootDir.resolve(folder);
-			List<Path> files = scraper.downloadChapter(item.getUrl(), chapterDir, config.getImageDelayMs());
+			List<Path> files = downloadChapter(site, item.getUrl(), chapterDir);
 			afterChapterDownload(chapterDir, merge);
 			log.info("單話下載完成：{} 張 → {}", files.size(), chapterDir);
 			return files.size();
 		}
 
-		List<ChapterRef> allChapters = scraper.fetchChapterList(item.getUrl());
+		List<ChapterRef> allChapters = switch (site) {
+			case WEBTOONS -> webtoonsScraper.fetchChapterList(item.getUrl());
+			case HIPMH -> hipMhScraper.fetchChapterList(item.getUrl());
+			case HAPPYMH -> scraper.fetchChapterList(item.getUrl());
+		};
 		if (allChapters.isEmpty()) {
 			log.error("找不到章節連結：{}", item.getUrl());
 			return 0;
@@ -79,15 +115,36 @@ public class MangaImageDownloader {
 			ChapterRef ch = selected.get(c);
 			Path chapterDir = mangaDir.resolve(ch.safeFolderName());
 			log.info("--- [{}/{}] {} ---", c + 1, selected.size(), ch.title());
-			List<Path> files = scraper.downloadChapter(ch.url(), chapterDir, config.getImageDelayMs());
+			List<Path> files = downloadChapter(site, ch.url(), chapterDir);
 			afterChapterDownload(chapterDir, merge);
 			count += files.size();
 			if (c < selected.size() - 1 && config.getChapterDelayMs() > 0) {
-				Thread.sleep(config.getChapterDelayMs());
+				DownloadPace.pauseThread(config.getChapterDelayMs(), config.getDelayJitterMs());
 			}
 		}
 		log.info("《{}》完成，共 {} 張圖片 → {}", item.displayName(), count, mangaDir);
 		return count;
+	}
+
+	private static Site siteOf(String url) {
+		if (HipMhScraper.isHipMhUrl(url)) {
+			return Site.HIPMH;
+		}
+		if (WebtoonsScraper.isWebtoonUrl(url)) {
+			return Site.WEBTOONS;
+		}
+		return Site.HAPPYMH;
+	}
+
+	private List<Path> downloadChapter(Site site, String url, Path chapterDir) throws Exception {
+		int imageDelay = config.getImageDelayMs();
+		int jitter = config.getDelayJitterMs();
+		boolean human = config.isHumanLikeScroll();
+		return switch (site) {
+			case WEBTOONS -> webtoonsScraper.downloadChapter(url, chapterDir, imageDelay, jitter, human);
+			case HIPMH -> hipMhScraper.downloadChapter(url, chapterDir, imageDelay, jitter, human);
+			case HAPPYMH -> scraper.downloadChapter(url, chapterDir, imageDelay, jitter, human);
+		};
 	}
 
 	private static String resolveMangaFolderName(MangaDownloadItem item, List<ChapterRef> chapters) {

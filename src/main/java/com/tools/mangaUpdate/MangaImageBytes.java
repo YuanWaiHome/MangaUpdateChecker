@@ -76,15 +76,20 @@ public final class MangaImageBytes {
 	 * 將任意瀏覽器可解碼的圖片位元組轉成 JPEG（合併與存檔用）。
 	 */
 	public static byte[] toJpegViaBrowser(Page page, byte[] raw) throws Exception {
+		return toJpegViaBrowser(page, raw, 0.92);
+	}
+
+	public static byte[] toJpegViaBrowser(Page page, byte[] raw, double jpegQuality) throws Exception {
 		if (isJpeg(raw)) {
 			return raw;
 		}
+		double quality = jpegQuality > 0 && jpegQuality <= 1 ? jpegQuality : 0.92;
 		String format = detectFormat(raw);
 		String mime = mimeForFormat(format);
 		String base64 = Base64.getEncoder().encodeToString(raw);
 		Object result = page.evaluate(
 				"""
-						async ({ base64, mime }) => {
+						async ({ base64, mime, quality }) => {
 						  const dataUrl = `data:${mime};base64,${base64}`;
 						  const img = await new Promise((resolve, reject) => {
 						    const i = new Image();
@@ -103,14 +108,14 @@ public final class MangaImageBytes {
 						    canvas.toBlob(
 						      b => (b ? resolve(b) : reject(new Error('toBlob failed'))),
 						      'image/jpeg',
-						      0.92
+						      quality
 						    );
 						  });
 						  const ab = await blob.arrayBuffer();
 						  return Array.from(new Uint8Array(ab));
 						}
 						""",
-				Map.of("base64", base64, "mime", mime));
+				Map.of("base64", base64, "mime", mime, "quality", quality));
 		return toByteArray(result);
 	}
 
